@@ -42,6 +42,8 @@ macro_rules! outln {
     };
 }
 
+const DEFAULT_BATCH_SIZE: usize = 10_000;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pari",
@@ -95,7 +97,7 @@ struct IndexArgs {
     #[arg(long, value_enum, default_value_t = CliSignatureScheme::PariAffine32V1)]
     signature_scheme: CliSignatureScheme,
     /// Records committed per batch. Smaller values reduce uncommitted overlay memory.
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
     batch_size: usize,
     /// Store full signatures so `search --scores` can report similarity.
     #[arg(long)]
@@ -195,7 +197,7 @@ struct DedupArgs {
     #[arg(long)]
     json: bool,
     /// Records indexed per atomic in-memory batch.
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
     batch_size: usize,
     /// Group in bounded memory, spilling sorted bucket records to this
     /// directory instead of building an in-memory index. Groups only; the
@@ -1004,6 +1006,12 @@ fn build_index(args: &IndexArgs, output: &Path) -> Result<IndexSummary, Box<dyn 
     }
 }
 
+// The batch size is an upper limit. Reserve at most the default batch up
+// front and let the vector grow if more records actually arrive.
+fn input_batch<T>(batch_size: usize) -> Vec<T> {
+    Vec::with_capacity(batch_size.min(DEFAULT_BATCH_SIZE))
+}
+
 fn build_index32(args: &IndexArgs, output: &Path) -> Result<IndexSummary, Box<dyn Error>> {
     let mut store = PersistentIndex32::create_with_options(
         output,
@@ -1014,7 +1022,7 @@ fn build_index32(args: &IndexArgs, output: &Path) -> Result<IndexSummary, Box<dy
     )?;
     let reporter = ProgressReporter::new(&args.progress)?;
     let reader = open_reader(&args.input)?;
-    let mut batch = Vec::with_capacity(args.batch_size);
+    let mut batch = input_batch(args.batch_size);
     let mut completed = 0_usize;
     for_json_lines(reader, |_line, record: Record| {
         batch.push((
@@ -1065,7 +1073,7 @@ fn build_index64(args: &IndexArgs, output: &Path) -> Result<IndexSummary, Box<dy
     )?;
     let reporter = ProgressReporter::new(&args.progress)?;
     let reader = open_reader(&args.input)?;
-    let mut batch = Vec::with_capacity(args.batch_size);
+    let mut batch = input_batch(args.batch_size);
     let mut completed = 0_usize;
     for_json_lines(reader, |_line, record: Record| {
         batch.push((
@@ -1357,7 +1365,7 @@ fn dedup32(args: &DedupArgs) -> Result<(), Box<dyn Error>> {
     let mut index = LshIndex32::new(args.threshold, args.num_perm, args.seed)?;
     let mut check = SimilarityCheck::new(args.min_similarity);
     let reader = open_reader(&args.input)?;
-    let mut batch = Vec::with_capacity(args.batch_size);
+    let mut batch = input_batch(args.batch_size);
     let mut completed = 0_usize;
     for_json_lines(reader, |_line, record: Record| {
         let sketch = make_sketch32(
@@ -1408,7 +1416,7 @@ fn dedup64(args: &DedupArgs) -> Result<(), Box<dyn Error>> {
     let mut index = LshIndex64::new(args.threshold, args.num_perm, args.seed)?;
     let mut check = SimilarityCheck::new(args.min_similarity);
     let reader = open_reader(&args.input)?;
-    let mut batch = Vec::with_capacity(args.batch_size);
+    let mut batch = input_batch(args.batch_size);
     let mut completed = 0_usize;
     for_json_lines(reader, |_line, record: Record| {
         let sketch = make_sketch64(
