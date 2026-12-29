@@ -516,6 +516,55 @@ fn lazy_queries_filter_stale_members_against_the_live_key_catalog() {
 }
 
 #[test]
+fn reference_builder_preserves_stored_signatures_for_both_widths() {
+    use pari_core::{MinHash32, MinHash64};
+    use pari_index::ScoreFilter;
+    use pari_store::{PersistentIndex32, PersistentIndex64, PersistentIndexOptions};
+
+    macro_rules! check {
+        ($writer:ty, $reader:ty, $sketch:ty) => {{
+            let fixture = Fixture::new();
+            let source = fixture.path("source");
+            let options = PersistentIndexOptions::new().store_signatures(true);
+            let mut writer =
+                <$writer>::create_with_options(&source, 0.6, 32, 7, options).expect("create");
+            let mut query = <$sketch>::new(32, 7).expect("sketch");
+            query.update(b"query");
+            for name in ["empty", "populated"] {
+                if name == "populated" {
+                    let mut other = query.clone();
+                    other.update(b"other");
+                    writer
+                        .insert_many([(17, &query), (2, &other)])
+                        .expect("insert");
+                    writer.compact().expect("compact");
+                }
+                let copy = fixture.path(name);
+                build_from_snapshot(&source, &copy).expect("convert");
+                let mut reader = <$reader>::open(&copy).expect("open");
+                assert!(reader.stores_signatures());
+                assert_eq!(
+                    reader
+                        .query_scored(&query, ScoreFilter::new())
+                        .expect("score copy"),
+                    writer
+                        .query_scored(&query, ScoreFilter::new())
+                        .expect("score source")
+                );
+                let external = fixture.path(&format!("{name}-external"));
+                build_external(&source, &external, BuildOptions::default()).expect("external");
+                assert_eq!(
+                    fs::read(copy).expect("copy"),
+                    fs::read(external).expect("external")
+                );
+            }
+        }};
+    }
+    check!(PersistentIndex32, LazyIndex32, MinHash32);
+    check!(PersistentIndex64, LazyIndex64, MinHash64);
+}
+
+#[test]
 fn external_builder_carries_stored_signatures() {
     use pari_core::MinHash32;
     use pari_store::{PersistentIndex32, PersistentIndexOptions, ScoreFilter};
@@ -602,6 +651,9 @@ fn external_builder_carries_stored_signatures() {
     file = IndexFile::new(file.metadata().clone(), sections).expect("file");
     let mismatched = fixture.path("mismatched-source");
     fs::write(&mismatched, file.encode().expect("encode")).expect("write");
+    let rejected = fixture.path("rejected-reference");
+    assert!(build_from_snapshot(&mismatched, &rejected).is_err());
+    assert!(!rejected.exists());
     assert!(build_external(
         &mismatched,
         fixture.path("rejected"),

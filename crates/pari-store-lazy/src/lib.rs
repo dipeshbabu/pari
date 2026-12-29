@@ -785,7 +785,7 @@ impl_lazy_index!(
 /// This reference builder materializes the bucket map in memory. Large builds
 /// should use `pari-store-build`, which produces byte-compatible segments using
 /// bounded spill buffers and external merge. The source signature scheme and
-/// width are preserved exactly.
+/// width are preserved exactly, including any stored signature rows.
 pub fn build_from_snapshot(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -836,6 +836,17 @@ pub fn build_from_snapshot(
         Section::new(SectionKind::Keys, true, keys_payload)?,
         Section::new(SectionKind::BandHashes, true, hashes_payload)?,
     ];
+    // The output retains file key order, so positional signature rows can
+    // be copied verbatim, including the zero-row marker on empty indexes.
+    for segment in signature_segments(
+        &source_layout,
+        source_layout.sections(),
+        &mut source_file,
+        keys.len(),
+    )? {
+        let payload = source_layout.read_section(&mut source_file, segment.section())?;
+        sections.push(Section::new(SectionKind::Signatures, false, payload)?);
+    }
     append_bucket_sections(&mut sections, &buckets)?;
     let output = IndexFile::new(metadata, sections)?.encode()?;
     atomic_create(destination, &output)
@@ -1080,6 +1091,21 @@ fn read_lazy_signatures(
     file: &mut File,
     file_keys: &[u64],
 ) -> Result<Option<LazySignatures>, LazyStoreError> {
+    let segments = signature_segments(layout, sections, file, file_keys.len())?;
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let mut rows: Vec<(u64, u64)> = file_keys.iter().copied().zip(0_u64..).collect();
+    rows.sort_unstable_by_key(|(key, _)| *key);
+    Ok(Some(LazySignatures { rows, segments }))
+}
+
+fn signature_segments(
+    layout: &FileLayout,
+    sections: &[SectionDescriptor],
+    file: &mut File,
+    key_count: usize,
+) -> Result<Vec<SignatureSegment>, LazyStoreError> {
     let mut segments = Vec::new();
     for descriptor in sections {
         if descriptor.kind() != SectionKind::Signatures {
@@ -1092,14 +1118,11 @@ fn read_lazy_signatures(
         }
         segments.push(decode_signature_segment(layout, file, *descriptor)?);
     }
-    if segments.is_empty() {
-        return Ok(None);
+    if !segments.is_empty() {
+        let rows = u64::try_from(key_count).map_err(|_| LazyStoreError::LengthOverflow)?;
+        validate_signature_coverage(&segments, rows)?;
     }
-    let rows = u64::try_from(file_keys.len()).map_err(|_| LazyStoreError::LengthOverflow)?;
-    validate_signature_coverage(&segments, rows)?;
-    let mut rows: Vec<(u64, u64)> = file_keys.iter().copied().zip(0_u64..).collect();
-    rows.sort_unstable_by_key(|(key, _)| *key);
-    Ok(Some(LazySignatures { rows, segments }))
+    Ok(segments)
 }
 
 /// Read a keys section in file order, validating its length and checksum.
