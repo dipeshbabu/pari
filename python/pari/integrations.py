@@ -110,7 +110,9 @@ def iter_polars_rows(
         source = pl.scan_parquet(source)
 
     if isinstance(source, pl.LazyFrame):
-        lazy = source.select(selected) if selected is not None else source
+        # Selecting zero columns in Polars also discards every row. Count
+        # the original rows in bounded frames and project at yield time.
+        lazy = source.select(selected) if selected else source
         if not hasattr(lazy, "collect_batches"):
             raise RuntimeError(
                 "this Polars version does not provide LazyFrame.collect_batches(); "
@@ -120,13 +122,16 @@ def iter_polars_rows(
             chunk_size=batch_size, maintain_order=True, engine="streaming"
         )
     elif isinstance(source, pl.DataFrame):
-        frame = source.select(selected) if selected is not None else source
+        frame = source.select(selected) if selected else source
         frames = frame.iter_slices(n_rows=batch_size)
     else:
         raise TypeError("source must be a Parquet path, polars DataFrame, or LazyFrame")
 
     for frame in frames:
-        yield from frame.iter_rows(named=True)
+        if selected == []:
+            yield from ({} for _ in range(frame.height))
+        else:
+            yield from frame.iter_rows(named=True)
 
 
 def iter_huggingface_rows(
@@ -140,10 +145,11 @@ def iter_huggingface_rows(
     batch_size = _positive_batch_size(batch_size)
     _require("datasets", "huggingface")
     dataset = source
-    if columns is not None:
+    selected = list(columns) if columns is not None else None
+    if selected:
         if not hasattr(dataset, "select_columns"):
             raise TypeError("source does not support Hugging Face column projection")
-        dataset = dataset.select_columns(list(columns))
+        dataset = dataset.select_columns(selected)
     if not hasattr(dataset, "iter"):
         raise TypeError("source must be a Hugging Face Dataset or IterableDataset")
 
@@ -157,6 +163,9 @@ def iter_huggingface_rows(
         if len(lengths) != 1:
             raise ValueError("Hugging Face batch columns have different lengths")
         length = lengths.pop()
+        if selected == []:
+            yield from ({} for _ in range(length))
+            continue
         for position in range(length):
             yield {name: batch[name][position] for name in names}
 
