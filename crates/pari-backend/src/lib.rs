@@ -376,6 +376,17 @@ pub trait StorageBackend {
     /// Read candidate members for each requested bucket in input order.
     fn query_buckets(&mut self, buckets: &[BucketKey]) -> Result<Vec<Vec<u64>>, BackendError>;
 
+    /// Fetch bucket rows and the live item count for an observed query.
+    /// Shared backends should read both in the same operation.
+    fn query_buckets_with_count(
+        &mut self,
+        buckets: &[BucketKey],
+    ) -> Result<(Vec<Vec<u64>>, usize), BackendError> {
+        let items =
+            usize::try_from(self.stats()?.items).map_err(|_| BackendError::LengthOverflow)?;
+        Ok((self.query_buckets(buckets)?, items))
+    }
+
     /// Delete keys in one backend batch, counting each removed key only once.
     fn delete_many(&mut self, keys: &[u64]) -> Result<usize, BackendError>;
 
@@ -398,7 +409,6 @@ pub struct BackendIndex32<B> {
     backend: B,
     descriptor: IndexDescriptor,
     query_metrics: Option<QueryMetrics>,
-    known_items: Option<usize>,
 }
 
 impl<B: StorageBackend> BackendIndex32<B> {
@@ -437,7 +447,6 @@ impl<B: StorageBackend> BackendIndex32<B> {
             backend,
             descriptor,
             query_metrics: None,
-            known_items: Some(0),
         })
     }
 
@@ -455,7 +464,6 @@ impl<B: StorageBackend> BackendIndex32<B> {
             backend,
             descriptor,
             query_metrics: None,
-            known_items: None,
         })
     }
 
@@ -479,9 +487,6 @@ impl<B: StorageBackend> BackendIndex32<B> {
             stored.push(StoredItem::new(key, self.band_hashes(sketch)?));
         }
         self.backend.insert_many(&stored)?;
-        if let Some(known_items) = &mut self.known_items {
-            *known_items = known_items.saturating_add(stored.len());
-        }
         Ok(())
     }
 
@@ -524,7 +529,11 @@ impl<B: StorageBackend> BackendIndex32<B> {
             return Ok(Vec::new());
         }
 
-        let bucket_members = self.backend.query_buckets(&unique_buckets)?;
+        let (bucket_members, items) = if started.is_some() {
+            self.backend.query_buckets_with_count(&unique_buckets)?
+        } else {
+            (self.backend.query_buckets(&unique_buckets)?, 0)
+        };
         if bucket_members.len() != unique_buckets.len() {
             return Err(BackendError::CorruptData {
                 reason: format!(
@@ -550,9 +559,7 @@ impl<B: StorageBackend> BackendIndex32<B> {
             output.push(keys);
         }
         if let (Some(metrics), Some(started)) = (&mut self.query_metrics, started) {
-            let possible = self
-                .known_items
-                .map_or(0, |items| items.saturating_mul(output.len()));
+            let possible = items.saturating_mul(output.len());
             metrics.record(output.len(), candidate_count, possible, started.elapsed());
         }
         Ok(output)
@@ -560,13 +567,7 @@ impl<B: StorageBackend> BackendIndex32<B> {
 
     /// Remove one key, returning whether it existed.
     pub fn remove(&mut self, key: u64) -> Result<bool, BackendIndexError> {
-        let removed = self.backend.delete_many(&[key])? == 1;
-        if removed {
-            if let Some(known_items) = &mut self.known_items {
-                *known_items = known_items.saturating_sub(1);
-            }
-        }
-        Ok(removed)
+        Ok(self.backend.delete_many(&[key])? == 1)
     }
 
     /// Remove a batch of keys, returning the number that existed.
@@ -576,11 +577,7 @@ impl<B: StorageBackend> BackendIndex32<B> {
     ) -> Result<usize, BackendIndexError> {
         let keys: BTreeSet<_> = keys.into_iter().collect();
         let keys: Vec<_> = keys.into_iter().collect();
-        let removed = self.backend.delete_many(&keys)?;
-        if let Some(known_items) = &mut self.known_items {
-            *known_items = known_items.saturating_sub(removed);
-        }
-        Ok(removed)
+        Ok(self.backend.delete_many(&keys)?)
     }
 
     /// Return whether one key exists.
@@ -625,7 +622,6 @@ impl<B: StorageBackend> BackendIndex32<B> {
     /// Return backend statistics.
     pub fn stats(&mut self) -> Result<BackendStats, BackendIndexError> {
         let mut stats = self.backend.stats()?;
-        self.known_items = usize::try_from(stats.items).ok();
         stats.queries = self.query_metrics;
         Ok(stats)
     }
@@ -790,6 +786,13 @@ impl StorageBackend for MemoryBackend {
                     .map_or_else(Vec::new, |members| members.iter().copied().collect())
             })
             .collect())
+    }
+
+    fn query_buckets_with_count(
+        &mut self,
+        buckets: &[BucketKey],
+    ) -> Result<(Vec<Vec<u64>>, usize), BackendError> {
+        Ok((self.query_buckets(buckets)?, self.records.len()))
     }
 
     fn delete_many(&mut self, keys: &[u64]) -> Result<usize, BackendError> {
