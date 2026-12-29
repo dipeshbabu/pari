@@ -46,6 +46,16 @@ fn observed_queries_count_live_items_after_reopen_and_direct_deletion() {
 }
 
 #[test]
+fn empty_observed_batch_counts_as_one_operation_without_queries() {
+    let mut index = BackendIndex32::create(MemoryBackend::new(), 0.8, 64, 1, None).expect("create");
+    index.set_observability(true);
+    assert!(index.query_many([]).expect("empty query").is_empty());
+    let metrics = index.stats().expect("stats").queries.expect("metrics");
+    assert_eq!((metrics.operations, metrics.queries), (1, 0));
+    assert_eq!((metrics.candidates, metrics.possible_candidates), (0, 0));
+}
+
+#[test]
 fn memory_backend_satisfies_shared_contract() {
     let backend = MemoryBackend::new();
     let capabilities = backend.capabilities();
@@ -157,6 +167,11 @@ mod redis_tests {
         assert_eq!((metrics.candidates, metrics.possible_candidates), (3, 3));
         // One trip for the query including the count, and one for stats.
         assert_eq!(updated.round_trips - stats.round_trips, 2);
+        assert!(reopened.query_many([]).expect("empty query").is_empty());
+        let empty = reopened.stats().expect("empty batch stats");
+        assert_eq!(empty.round_trips - updated.round_trips, 1);
+        let metrics = empty.queries.expect("metrics");
+        assert_eq!((metrics.operations, metrics.queries), (3, 2));
         drop(index);
         reopened.cleanup().expect("Redis cleanup");
     }

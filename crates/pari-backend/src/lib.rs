@@ -526,6 +526,9 @@ impl<B: StorageBackend> BackendIndex32<B> {
         }
 
         if query_positions.is_empty() {
+            if let (Some(metrics), Some(started)) = (&mut self.query_metrics, started) {
+                metrics.record(0, 0, 0, started.elapsed());
+            }
             return Ok(Vec::new());
         }
 
