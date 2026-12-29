@@ -1943,6 +1943,14 @@ where
 fn is_broken_pipe(error: &(dyn Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
+        // serde_json exposes the underlying I/O kind directly. Its source()
+        // skips the io::Error itself, so walking the chain alone misses it.
+        if error
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(|error| error.io_error_kind() == Some(io::ErrorKind::BrokenPipe))
+        {
+            return true;
+        }
         if error
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
