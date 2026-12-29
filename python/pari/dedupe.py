@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import gc
 from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from os import PathLike
+from threading import Lock
 from time import perf_counter
 from typing import Generic, Literal, TypeVar
 
@@ -14,6 +16,7 @@ from ._native import (
     ClosedIndexError,
     ConfigurationError,
     PariError,
+    StorageError,
     _DedupeEngine,
 )
 
@@ -122,6 +125,7 @@ class DedupeIndex(Generic[T]):
         "_engine",
         "_exact",
         "_feature",
+        "_ingest_lock",
         "_records",
         "_representative",
         "backend",
@@ -186,6 +190,7 @@ class DedupeIndex(Generic[T]):
         self._exact = exact
         self._representative = representative
         self._records: list[T] = []
+        self._ingest_lock = Lock()
         self._engine = _DedupeEngine(
             threshold=threshold,
             num_perm=num_perm,
@@ -212,7 +217,8 @@ class DedupeIndex(Generic[T]):
 
         self._ensure_open()
         feature = self._require_feature()
-        return self.add_features(record, feature(record))
+        with self._ingesting():
+            return self._add_features(record, feature(record))
 
     def add_many(
         self, records: Iterable[T], *, progress: ProgressCallback | None = None
@@ -233,6 +239,10 @@ class DedupeIndex(Generic[T]):
         """Add one record with precomputed features and return its stable index."""
 
         self._ensure_open()
+        with self._ingesting():
+            return self._add_features(record, features)
+
+    def _add_features(self, record: T, features: Iterable[ReadableBuffer]) -> int:
         key = len(self._records)
         self._engine.add_many(key, [features])
         self._records.append(record)
@@ -263,7 +273,8 @@ class DedupeIndex(Generic[T]):
         self._ensure_open()
         iterator = iter(items)
         if progress is None:
-            return self._add_all_batches(iterator)
+            with self._ingesting():
+                return self._add_all_batches(iterator)
         added = 0
         started = perf_counter()
 
@@ -276,9 +287,13 @@ class DedupeIndex(Generic[T]):
 
         while True:
             records: list[T] = []
-            self._engine.add_many(
-                len(self._records), feature_rows(records), batch_size=self._batch_size
-            )
+            with self._ingesting():
+                self._engine.add_many(
+                    len(self._records),
+                    feature_rows(records),
+                    batch_size=self._batch_size,
+                )
+                self._records.extend(records)
             if not records:
                 if (
                     progress is not None
@@ -295,7 +310,6 @@ class DedupeIndex(Generic[T]):
                     )
                 return added
 
-            self._records.extend(records)
             added += len(records)
             if progress is not None and started is not None:
                 self._emit_progress(
@@ -437,6 +451,7 @@ class DedupeIndex(Generic[T]):
     def close(self) -> None:
         """Sync the optional local backend and close this handle."""
 
+        self._ensure_idle()
         self._engine.close()
 
     def __len__(self) -> int:
@@ -452,7 +467,23 @@ class DedupeIndex(Generic[T]):
         self.close()
         return False
 
+    @contextmanager
+    def _ingesting(self) -> Iterator[None]:
+        # Feature iterators run before the native lock is held. Protect key
+        # allocation through publication of the matching Python records.
+        if not self._ingest_lock.acquire(blocking=False):
+            raise StorageError("dedupe index is busy ingesting records")
+        try:
+            yield
+        finally:
+            self._ingest_lock.release()
+
+    def _ensure_idle(self) -> None:
+        if self._ingest_lock.locked():
+            raise StorageError("dedupe index is busy ingesting records")
+
     def _ensure_open(self) -> None:
+        self._ensure_idle()
         if self.closed:
             raise ClosedIndexError("dedupe index is closed")
 

@@ -183,6 +183,11 @@ Feature extraction runs in Python. Each batch's byte buffers are copied into Rus
 
 `batch_size` sets the unit of atomicity and of progress reporting. Without a `progress` callback, `add_many` hands every batch to the native engine in one call, in chunks of up to 8,192 records that never cross a batch end, so the stages keep overlapping across batches and the default `batch_size=1024` ingests about as fast as a large one. If a batch fails, the earlier batches stay, the failing batch is removed, and the input may have been read a few chunks past it. With a `progress` callback, each batch is ingested in its own call so the callback can run, and cancel, between batches; every batch then waits for its last chunk to be inserted, so a batch of tens of thousands of records keeps the stages busy. In a 10M-record benchmark on a 12-vCPU machine with a cheap feature callback, batch-at-a-time ingest took about 93 s (`backend="memory"`) and 122 s (`backend="local"`) with `batch_size=1024`, and about 70 s and 78 s with `batch_size=65_536`. A larger batch rolls back more records when it fails, and with a callback holds more of them in memory while it is ingested.
 
+While Pari consumes a feature iterator, do not call back into the same index
+to add, query, sync, or close it. These operations raise `StorageError` until
+the current ingestion finishes. Progress callbacks run between committed
+batches and can inspect the index.
+
 Streaming integrations that should discard large source payloads immediately can retain a lightweight record reference and provide precomputed features separately:
 
 ```python

@@ -104,6 +104,56 @@ class DeduplicateFunctionTests(unittest.TestCase):
 
 
 class DedupeIndexTests(unittest.TestCase):
+    def test_feature_reentry_fails_but_progress_can_inspect_committed_rows(
+        self,
+    ) -> None:
+        def feature(record: str) -> list[bytes]:
+            if record == "recursive":
+                index.add_features("nested", [b"x"])
+            return [record.encode()]
+
+        with DedupeIndex(feature, batch_size=1, num_perm=32) as index:
+            with self.assertRaisesRegex(StorageError, "busy"):
+                index.add("recursive")
+            self.assertEqual(len(index), 0)
+            observed = []
+            with self.assertRaisesRegex(StorageError, "busy"):
+                index.add_many(
+                    ["x", "recursive"],
+                    progress=lambda _event: observed.append(index.result().kept),
+                )
+            self.assertEqual(observed, [("x",)])
+            self.assertEqual(index.add("x"), 1)
+            self.assertEqual(index.result().dropped_indices, (1,))
+
+    def test_recursive_add_cannot_desynchronize_records_and_keys(self) -> None:
+        for local in (False, True):
+            for threads in (1, 2):
+                with (
+                    self.subTest(local=local, threads=threads),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    path = Path(directory) / "mirror.pari" if local else None
+                    with DedupeIndex(
+                        path=path, num_perm=32, batch_size=2, threads=threads
+                    ) as index:
+                        self.assertEqual(index.add_features("first", [b"x"]), 0)
+
+                        def rows(target=index):
+                            target.add_features("nested", [b"x"])
+                            yield "outer", [b"y"]
+
+                        with self.assertRaisesRegex(StorageError, "busy"):
+                            index.add_many_features(rows())
+                        self.assertEqual(len(index), 1)
+                        self.assertEqual(index.add_features("last", [b"x"]), 1)
+                        self.assertEqual(index.candidate_pairs(), (("first", "last"),))
+                        self.assertEqual(index.result().dropped, ("last",))
+                    if path is not None:
+                        with Index.open(path) as mirror:
+                            self.assertEqual(len(mirror), 2)
+                            self.assertIn(1, mirror)
+
     def test_bulk_group_building_matches_per_group_conversion(self) -> None:
         records = [{"text": f"family {index // 3} member"} for index in range(300)]
         records += [{"text": f"unique {index}"} for index in range(50)]
