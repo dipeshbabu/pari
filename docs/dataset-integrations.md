@@ -57,7 +57,8 @@ Parquet paths use [`ParquetFile.iter_batches`](https://arrow.apache.org/docs/pyt
 
 For Parquet paths, `columns` also accepts nested field paths such as
 `"document.text"`. Projection is applied by the Parquet reader, and the yielded
-row keeps Arrow's nested dictionary structure.
+row keeps Arrow's nested dictionary structure. A missing column or nested
+path raises `KeyError` before the first row is yielded.
 
 ```python
 from pari.integrations import iter_pyarrow_rows
