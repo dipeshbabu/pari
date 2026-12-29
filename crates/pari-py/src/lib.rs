@@ -496,9 +496,12 @@ impl PyMinHash {
             .map_err(|error| binding_error(error.into()))
     }
 
-    fn merge(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn merge(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            return Ok(());
+        }
         let other = clone_minhash32(other)?;
-        self.inner
+        slf.inner
             .merge(&other)
             .map_err(|error| binding_error(error.into()))
     }
@@ -649,9 +652,12 @@ impl PyMinHash64 {
             .map_err(|error| binding_error(error.into()))
     }
 
-    fn merge(&mut self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn merge(mut slf: PyRefMut<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slf.as_ptr() == other.as_ptr() {
+            return Ok(());
+        }
         let other = clone_minhash64(other)?;
-        self.inner
+        slf.inner
             .merge(&other)
             .map_err(|error| binding_error(error.into()))
     }
