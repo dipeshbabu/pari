@@ -55,10 +55,21 @@ def iter_pyarrow_rows(
 
     if isinstance(source, (str, Path)):
         parquet = _require("pyarrow.parquet", "pyarrow")
-        batches = parquet.ParquetFile(source).iter_batches(
-            batch_size=batch_size, columns=selected
-        )
-        selected = None
+        with parquet.ParquetFile(source) as file:
+            if selected is not None:
+                # Parquet silently ignores unknown projections. Include parent
+                # paths as well as leaves so nested selections remain valid.
+                paths = {
+                    ".".join(parts[:end])
+                    for parts in file.reader.column_paths
+                    for end in range(1, len(parts) + 1)
+                }
+                for column in selected:
+                    if column not in paths:
+                        raise KeyError(f"Unknown Parquet column: {column!r}")
+            for batch in file.iter_batches(batch_size=batch_size, columns=selected):
+                yield from batch.to_pylist()
+        return
     elif isinstance(source, pa.Table):
         table = source.select(selected) if selected is not None else source
         batches = table.to_batches(max_chunksize=batch_size)

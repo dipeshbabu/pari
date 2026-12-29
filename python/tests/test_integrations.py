@@ -54,6 +54,33 @@ class OptionalDependencyTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_PYARROW, "PyArrow is not installed")
 class PyArrowIntegrationTests(unittest.TestCase):
+    def test_missing_parquet_projection_fails_before_ingestion(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({"id": [1, 2], "document": [{"text": "a"}, {"text": "b"}]})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.parquet"
+            pq.write_table(table, path)
+            for missing in ("typo", "document.typo"):
+                with (
+                    self.subTest(missing=missing),
+                    DedupeIndex(num_perm=32, batch_size=1) as index,
+                ):
+                    with self.assertRaisesRegex(KeyError, "typo"):
+                        integrations.add_pyarrow(
+                            index,
+                            path,
+                            columns=["id", missing],
+                            record=lambda row: row["id"],
+                            features=lambda row: [str(row.get("document")).encode()],
+                        )
+                    self.assertEqual(len(index), 0)
+            self.assertEqual(
+                list(integrations.iter_pyarrow_rows(path, columns=["document"])),
+                [{"document": {"text": "a"}}, {"document": {"text": "b"}}],
+            )
+
     def test_parquet_nested_projection_is_applied_once(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
