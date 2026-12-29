@@ -1083,9 +1083,11 @@ fn closed_stdout_pipe_exits_cleanly_without_panicking() {
     assert_success(&build.wait_with_output().expect("index output"));
 
     let index_arg = index.to_string_lossy().into_owned();
-    let commands: [(&[&str], &str); 4] = [
+    let commands: [(&[&str], &str); 6] = [
         (&["dedup", "--emit", "pairs"], &records),
+        (&["dedup", "--emit", "pairs", "--json"], &records),
         (&["search", "--index", &index_arg], &queries),
+        (&["search", "--index", &index_arg, "--json"], &queries),
         (&["stats", "--index", &index_arg], ""),
         (&["completion", "bash"], ""),
     ];
