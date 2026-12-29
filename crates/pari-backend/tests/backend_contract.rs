@@ -31,6 +31,21 @@ fn public_backend_extension_types_are_constructible() {
 }
 
 #[test]
+fn observed_queries_count_live_items_after_reopen_and_direct_deletion() {
+    let item = sketch(&[b"alpha"], 64, 1);
+    let mut index = BackendIndex32::create(MemoryBackend::new(), 0.8, 64, 1, None).expect("create");
+    index.insert_many([(1, &item), (2, &item)]).expect("insert");
+    let mut reopened = BackendIndex32::open(index.into_backend()).expect("reopen");
+    reopened.set_observability(true);
+    reopened.query_many([&item, &item]).expect("query");
+    reopened.backend_mut().delete_many(&[2]).expect("delete");
+    assert_eq!(reopened.query(&item).expect("query"), vec![1]);
+    let metrics = reopened.stats().expect("stats").queries.expect("metrics");
+    assert_eq!((metrics.operations, metrics.queries), (2, 3));
+    assert_eq!((metrics.candidates, metrics.possible_candidates), (5, 5));
+}
+
+#[test]
 fn memory_backend_satisfies_shared_contract() {
     let backend = MemoryBackend::new();
     let capabilities = backend.capabilities();
@@ -126,13 +141,22 @@ mod redis_tests {
         let reopened_backend =
             RedisBackend::connect(&url, &namespace).expect("second Redis handle");
         let mut reopened = BackendIndex32::open(reopened_backend).expect("open shared namespace");
+        reopened.set_observability(true);
         assert_eq!(
             reopened.query(&first).expect("query through second handle"),
             vec![1]
         );
         let stats = reopened.stats().expect("Redis stats");
         assert_eq!(stats.items, 1);
-        assert!(stats.round_trips > 0);
+        let metrics = stats.queries.expect("metrics");
+        assert_eq!((metrics.candidates, metrics.possible_candidates), (1, 1));
+        index.insert(2, &first).expect("insert from other handle");
+        assert_eq!(reopened.query(&first).expect("query"), vec![1, 2]);
+        let updated = reopened.stats().expect("updated stats");
+        let metrics = updated.queries.expect("metrics");
+        assert_eq!((metrics.candidates, metrics.possible_candidates), (3, 3));
+        // One trip for the query including the count, and one for stats.
+        assert_eq!(updated.round_trips - stats.round_trips, 2);
         drop(index);
         reopened.cleanup().expect("Redis cleanup");
     }

@@ -110,6 +110,61 @@ impl RedisBackend {
     fn bump_round_trip(&mut self) {
         self.round_trips = self.round_trips.saturating_add(1);
     }
+
+    fn read_buckets(
+        &mut self,
+        buckets: &[BucketKey],
+        count_items: bool,
+    ) -> Result<(Vec<Vec<u64>>, usize), BackendError> {
+        let mut pipeline = redis::pipe();
+        if count_items {
+            // Keep the count consistent with the bucket rows when a second
+            // handle is updating this namespace. MULTI/EXEC is pipelined.
+            pipeline.atomic();
+        }
+        for bucket in buckets {
+            let (lower, upper) = bucket_lex_range(*bucket);
+            pipeline
+                .cmd("ZRANGEBYLEX")
+                .arg(&self.keys.buckets)
+                .arg(lower)
+                .arg(upper);
+        }
+        if count_items {
+            pipeline.cmd("HLEN").arg(&self.keys.records);
+        }
+        self.bump_round_trip();
+        let mut raw: Vec<redis::Value> = pipeline
+            .query(&mut self.connection)
+            .map_err(|error| redis_error("batch bucket query", &error))?;
+        let items = if count_items {
+            let count = raw.pop().ok_or_else(|| BackendError::CorruptData {
+                reason: "Redis did not return the observed item count".to_owned(),
+            })?;
+            redis::from_owned_redis_value(count)
+                .map_err(|error| redis_error("observed item count", &error))?
+        } else {
+            0
+        };
+        if raw.len() != buckets.len() {
+            return Err(BackendError::CorruptData {
+                reason: "Redis returned the wrong number of bucket result rows".to_owned(),
+            });
+        }
+        let rows = raw
+            .into_iter()
+            .zip(buckets.iter().copied())
+            .map(|(row, bucket)| {
+                let members: Vec<Vec<u8>> = redis::from_owned_redis_value(row)
+                    .map_err(|error| redis_error("batch bucket query", &error))?;
+                members
+                    .into_iter()
+                    .map(|member| decode_bucket_member(bucket, &member))
+                    .collect()
+            })
+            .collect::<Result<_, BackendError>>()?;
+        Ok((rows, items))
+    }
 }
 
 impl StorageBackend for RedisBackend {
@@ -219,33 +274,14 @@ impl StorageBackend for RedisBackend {
         if buckets.is_empty() {
             return Ok(Vec::new());
         }
-        let mut pipeline = redis::pipe();
-        for bucket in buckets {
-            let (lower, upper) = bucket_lex_range(*bucket);
-            pipeline
-                .cmd("ZRANGEBYLEX")
-                .arg(&self.keys.buckets)
-                .arg(lower)
-                .arg(upper);
-        }
-        self.bump_round_trip();
-        let raw: Vec<Vec<Vec<u8>>> = pipeline
-            .query(&mut self.connection)
-            .map_err(|error| redis_error("batch bucket query", &error))?;
-        if raw.len() != buckets.len() {
-            return Err(BackendError::CorruptData {
-                reason: "Redis returned the wrong number of bucket result rows".to_owned(),
-            });
-        }
-        raw.into_iter()
-            .zip(buckets.iter().copied())
-            .map(|(members, bucket)| {
-                members
-                    .into_iter()
-                    .map(|member| decode_bucket_member(bucket, &member))
-                    .collect()
-            })
-            .collect()
+        self.read_buckets(buckets, false).map(|(rows, _)| rows)
+    }
+
+    fn query_buckets_with_count(
+        &mut self,
+        buckets: &[BucketKey],
+    ) -> Result<(Vec<Vec<u64>>, usize), BackendError> {
+        self.read_buckets(buckets, true)
     }
 
     fn delete_many(&mut self, keys: &[u64]) -> Result<usize, BackendError> {
