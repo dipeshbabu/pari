@@ -179,6 +179,20 @@ class PyArrowIntegrationTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_POLARS, "Polars is not installed")
 class PolarsIntegrationTests(unittest.TestCase):
+    def test_empty_projection_preserves_polars_row_count(self) -> None:
+        import polars as pl
+
+        frame = pl.DataFrame({"id": [1, 2, 3]})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.parquet"
+            frame.write_parquet(path)
+            for source in (frame, frame.lazy(), path):
+                with self.subTest(source=type(source).__name__):
+                    rows = integrations.iter_polars_rows(
+                        source, columns=[], batch_size=2
+                    )
+                    self.assertEqual(list(rows), [{}, {}, {}])
+
     def test_dataframe_lazyframe_projection_and_nulls(self) -> None:
         import polars as pl
 
@@ -204,6 +218,20 @@ class PolarsIntegrationTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_DATASETS, "Hugging Face Datasets is not installed")
 class HuggingFaceIntegrationTests(unittest.TestCase):
+    def test_empty_projection_preserves_dataset_row_count(self) -> None:
+        from datasets import Dataset, IterableDataset
+
+        sources = [
+            Dataset.from_dict({"id": [1, 2, 3]}),
+            IterableDataset.from_generator(lambda: ({"id": i} for i in range(3))),
+        ]
+        for source in sources:
+            with self.subTest(source=type(source).__name__):
+                rows = integrations.iter_huggingface_rows(
+                    source, columns=[], batch_size=2
+                )
+                self.assertEqual(list(rows), [{}, {}, {}])
+
     def test_dataset_and_iterable_dataset_batches_preserve_order_and_nulls(
         self,
     ) -> None:

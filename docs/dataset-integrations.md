@@ -45,6 +45,9 @@ finally:
 
 The adapter's `batch_size` controls source conversion. `DedupeIndex.batch_size` independently controls native signature and insertion batches.
 
+Omitting `columns` keeps every field. Passing `columns=[]` keeps one empty
+dictionary per input row, so the number and order of records stay the same.
+
 ## PyArrow and Parquet
 
 `iter_pyarrow_rows` accepts:
