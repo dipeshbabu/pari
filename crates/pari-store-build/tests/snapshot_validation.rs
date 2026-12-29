@@ -775,6 +775,12 @@ fn split_key_metadata_builds_and_opens_in_every_reader() {
         },
     )
     .expect("build split");
+    let reference = fixture.path("split-reference");
+    build_from_snapshot(&split, &reference).expect("convert split metadata");
+    assert_eq!(
+        fs::read(&reference).expect("reference snapshot"),
+        fs::read(&built).expect("external snapshot")
+    );
     let layout =
         FileLayout::read_from(&mut fs::File::open(&built).expect("built")).expect("layout");
     let count = |kind| {
@@ -797,6 +803,28 @@ fn split_key_metadata_builds_and_opens_in_every_reader() {
         assert_eq!(&persistent.query(sketch).expect("built query"), candidates);
         assert_eq!(&lazy.query(sketch).expect("lazy query"), candidates);
     }
+}
+
+#[test]
+fn reference_builder_rejects_duplicate_keys_across_metadata_chunks() {
+    let fixture = Fixture::new();
+    let source = fixture.path("duplicate-source");
+    let split = fixture.path("duplicate-split");
+    let copy = fixture.path("copy");
+    fs::write(
+        &source,
+        snapshot(
+            SignatureScheme::PariAffine64V1,
+            &[5, 8, 5],
+            false,
+            false,
+            None,
+        ),
+    )
+    .expect("source");
+    assert_eq!(split_metadata(&source, &split, 2), 2);
+    assert!(build_from_snapshot(&split, &copy).is_err());
+    assert!(!copy.exists());
 }
 
 #[test]
