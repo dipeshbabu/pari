@@ -234,7 +234,6 @@ pub fn build_external(
     build_external_with_hook(source.as_ref(), destination.as_ref(), options, || Ok(()))
 }
 
-#[allow(clippy::too_many_lines)] // One linear validate, spill, merge, publish pipeline.
 fn build_external_with_hook(
     source: &Path,
     destination: &Path,
@@ -250,7 +249,18 @@ fn build_external_with_hook(
         return Err(BuildError::AlreadyExists(destination.to_path_buf()));
     }
 
-    let mut source_file = File::open(source)?;
+    build_from_file(File::open(source)?, destination, options, before_publish)
+}
+
+/// Read the entire build from one open snapshot, even if another writer
+/// replaces the source path while the build is in progress.
+#[allow(clippy::too_many_lines)] // One linear validate, spill, merge, publish pipeline.
+fn build_from_file(
+    mut source_file: File,
+    destination: &Path,
+    options: BuildOptions,
+    before_publish: impl FnOnce() -> Result<(), BuildError>,
+) -> Result<BuildStats, BuildError> {
     let layout = FileLayout::read_with_generations(&mut source_file)?;
     validate_source_metadata(&layout)?;
     if !layout.deltas().is_empty() {
@@ -265,7 +275,7 @@ fn build_external_with_hook(
         let nonce = build_nonce()?;
         let mut temporary = TemporaryFiles::new();
         let folded = temporary.track(temp_path(destination, nonce, "folded"));
-        fold::write_folded_snapshot(source, &layout, &folded, nonce, &mut temporary)?;
+        fold::write_folded_snapshot(&mut source_file, &layout, &folded, nonce, &mut temporary)?;
         drop(source_file);
         let mut stats = build_external_with_hook(&folded, destination, options, before_publish)?;
         stats.folded_generations = layout.deltas().len();
@@ -324,7 +334,7 @@ fn build_external_with_hook(
     let mut temporary = TemporaryFiles::new();
     // Reuse needs strictly increasing keys, which also proves them unique.
     let reusable = if options.reuse_source_buckets && ordered {
-        reuse::reusable_source_buckets(source, &layout, &chunks, bands, records)?
+        reuse::reusable_source_buckets(&source_file, &layout, &chunks, bands, records)?
     } else {
         None
     };
@@ -353,7 +363,7 @@ fn build_external_with_hook(
     }
 
     let run_paths = spill_runs(
-        source,
+        &source_file,
         &chunks,
         bands,
         destination,
@@ -613,9 +623,43 @@ fn source_keys_are_ordered(
     Ok(ordered)
 }
 
+/// The key and hash streams interleave reads. Cloning a File would share
+/// the seek position, so each buffered reader tracks its own offset.
+struct SourceCursor<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl<'a> SourceCursor<'a> {
+    const fn new(file: &'a File) -> Self {
+        Self { file, offset: 0 }
+    }
+}
+
+impl Read for SourceCursor<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let count = self.file.read(buf)?;
+        self.offset += u64::try_from(count).map_err(io::Error::other)?;
+        Ok(count)
+    }
+}
+
+impl Seek for SourceCursor<'_> {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        self.offset = match target {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.file.metadata()?.len().checked_add_signed(delta),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid source offset"))?;
+        Ok(self.offset)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spill_runs(
-    source: &Path,
+    source: &File,
     chunks: &[MetadataChunk],
     bands: usize,
     destination: &Path,
@@ -640,8 +684,10 @@ fn spill_runs(
     let mut runs = Vec::new();
     // Keys and band-hash rows are row-aligned, so two buffered readers walk
     // them in step instead of seeking for every item.
-    let mut key_reader = BufReader::with_capacity(SPILL_READ_BUFFER_BYTES, File::open(source)?);
-    let mut row_reader = BufReader::with_capacity(SPILL_READ_BUFFER_BYTES, File::open(source)?);
+    let mut key_reader =
+        BufReader::with_capacity(SPILL_READ_BUFFER_BYTES, SourceCursor::new(source));
+    let mut row_reader =
+        BufReader::with_capacity(SPILL_READ_BUFFER_BYTES, SourceCursor::new(source));
 
     for MetadataChunk {
         keys,
@@ -1599,6 +1645,43 @@ mod tests {
         assert!(temporary_artifacts(&destination).is_empty());
         cleanup(&source);
         cleanup(&destination);
+    }
+
+    #[test]
+    fn concurrent_source_replacement_does_not_mix_generations() {
+        let (source, sketches) = source_fixture("source-race");
+        let expected = test_path("source-race-expected");
+        build_external(&source, &expected, BuildOptions::default()).expect("baseline");
+        let original = fs::File::open(&source).expect("open source");
+        // A writer replaces the file under the same name, changing key 0's buckets.
+        let mut writer = PersistentIndex32::open(&source).expect("open writer");
+        assert!(writer.remove(0));
+        writer.insert(0, &sketches[1]).expect("replace key");
+        writer.compact().expect("publish replacement");
+        drop(writer);
+        for reuse_source_buckets in [false, true] {
+            let output = test_path("source-race-output");
+            super::build_from_file(
+                original.try_clone().expect("source handle"),
+                &output,
+                BuildOptions {
+                    reuse_source_buckets,
+                    ..BuildOptions::default()
+                },
+                || Ok(()),
+            )
+            .expect("build from open snapshot");
+            let mut reader = LazyIndex32::open(&output).expect("open copy");
+            assert_eq!(reader.query(&sketches[0]).expect("query"), vec![0]);
+            assert_eq!(
+                fs::read(&expected).expect("expected"),
+                fs::read(&output).expect("output")
+            );
+            drop(reader);
+            cleanup(&output);
+        }
+        cleanup(&expected);
+        cleanup(&source);
     }
 
     #[test]
