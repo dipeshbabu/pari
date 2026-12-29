@@ -255,7 +255,7 @@ impl LazyIndexCore {
         let mut file = File::open(path)?;
         let layout = FileLayout::read_with_generations(&mut file)?;
         validate_metadata(layout.metadata(), expected_scheme)?;
-        let keys_sections = key_sections(layout.sections())?;
+        let pairs = key_metadata_pairs(layout.sections())?;
         let bucket_sections = collect_bucket_sections(layout.sections(), false)?;
         if bucket_sections.is_empty() {
             return Err(LazyStoreError::InvalidSnapshot {
@@ -264,7 +264,7 @@ impl LazyIndexCore {
         }
 
         let mut keys = Vec::new();
-        for descriptor in keys_sections {
+        for (descriptor, _) in pairs {
             keys.extend(read_source_keys_in_file_order(
                 &layout, &mut file, descriptor,
             )?);
@@ -351,7 +351,7 @@ impl LazyIndexCore {
                 }
             }
             let mut keys = Vec::new();
-            for descriptor in key_sections(&sections)? {
+            for (descriptor, _) in key_metadata_pairs(&sections)? {
                 keys.extend(read_keys(&self.layout, &mut self.file, descriptor)?);
             }
             for key in &keys {
@@ -799,50 +799,53 @@ pub fn build_from_snapshot(
     let source_layout = FileLayout::read_from(&mut source_file)?;
     validate_metadata(source_layout.metadata(), None)?;
     reject_required_tombstones(&source_layout)?;
-    let keys_descriptor = required_unique_section(&source_layout, SectionKind::Keys)?;
-    let hashes_descriptor = required_unique_section(&source_layout, SectionKind::BandHashes)?;
-    let keys_payload = source_layout.read_section(&mut source_file, keys_descriptor)?;
-    let hashes_payload = source_layout.read_section(&mut source_file, hashes_descriptor)?;
-
-    let keys = decode_phase1_keys(&keys_payload)?;
     let bands = usize::try_from(source_layout.metadata().bands())
         .map_err(|_| LazyStoreError::LengthOverflow)?;
-    let rows = decode_phase1_band_hashes(&hashes_payload, bands)?;
-    if keys.len() != rows.len() {
-        return Err(LazyStoreError::InvalidSnapshot {
-            reason: "phase-1 key and band-hash counts differ",
-        });
-    }
-
+    let mut sections = Vec::new();
+    let mut hash_sections = Vec::new();
+    let mut seen = HashSet::new();
     let mut buckets: BTreeMap<BucketKey, Vec<u64>> = BTreeMap::new();
-    for (key, hashes) in keys.iter().copied().zip(&rows) {
-        for (band, hash) in hashes.iter().copied().enumerate() {
-            buckets
-                .entry(BucketKey::new(
-                    u32::try_from(band).map_err(|_| LazyStoreError::LengthOverflow)?,
-                    hash,
-                ))
-                .or_default()
-                .push(key);
+    for (keys_descriptor, hashes_descriptor) in key_metadata_pairs(source_layout.sections())? {
+        let keys_payload = source_layout.read_section(&mut source_file, keys_descriptor)?;
+        let hashes_payload = source_layout.read_section(&mut source_file, hashes_descriptor)?;
+        let keys = decode_phase1_keys(&keys_payload)?;
+        let rows = decode_phase1_band_hashes(&hashes_payload, bands)?;
+        if keys.len() != rows.len() {
+            return Err(LazyStoreError::InvalidSnapshot {
+                reason: "phase-1 key and band-hash counts differ",
+            });
         }
+        for (key, hashes) in keys.into_iter().zip(rows) {
+            if !seen.insert(key) {
+                return Err(LazyStoreError::InvalidSnapshot {
+                    reason: "duplicate key in persisted keys section",
+                });
+            }
+            for (band, hash) in hashes.into_iter().enumerate() {
+                let band = u32::try_from(band).map_err(|_| LazyStoreError::LengthOverflow)?;
+                buckets
+                    .entry(BucketKey::new(band, hash))
+                    .or_default()
+                    .push(key);
+            }
+        }
+        sections.push(Section::new(SectionKind::Keys, true, keys_payload)?);
+        hash_sections.push(Section::new(SectionKind::BandHashes, true, hashes_payload)?);
     }
+    sections.extend(hash_sections);
 
     for members in buckets.values_mut() {
         members.sort_unstable();
     }
 
     let metadata = clone_metadata(source_layout.metadata())?;
-    let mut sections = vec![
-        Section::new(SectionKind::Keys, true, keys_payload)?,
-        Section::new(SectionKind::BandHashes, true, hashes_payload)?,
-    ];
     // The output retains file key order, so positional signature rows can
     // be copied verbatim, including the zero-row marker on empty indexes.
     for segment in signature_segments(
         &source_layout,
         source_layout.sections(),
         &mut source_file,
-        keys.len(),
+        seen.len(),
     )? {
         let payload = source_layout.read_section(&mut source_file, segment.section())?;
         sections.push(Section::new(SectionKind::Signatures, false, payload)?);
@@ -962,11 +965,13 @@ fn clone_metadata(metadata: &IndexMetadata) -> Result<IndexMetadata, LazyStoreEr
     .map_err(LazyStoreError::Format)
 }
 
-/// Return the required `Keys` sections in file order.
+/// Pair each required key section with its band hashes in file order.
 ///
 /// Large catalogs are split into row-aligned `Keys`/`BandHashes` pairs, so the
 /// number of `Keys` sections must match the number of `BandHashes` sections.
-fn key_sections(sections: &[SectionDescriptor]) -> Result<Vec<SectionDescriptor>, LazyStoreError> {
+fn key_metadata_pairs(
+    sections: &[SectionDescriptor],
+) -> Result<Vec<(SectionDescriptor, SectionDescriptor)>, LazyStoreError> {
     let of_kind = |kind| -> Vec<SectionDescriptor> {
         sections
             .iter()
@@ -978,7 +983,7 @@ fn key_sections(sections: &[SectionDescriptor]) -> Result<Vec<SectionDescriptor>
     let hashes = of_kind(SectionKind::BandHashes);
     if keys.is_empty() {
         return Err(LazyStoreError::InvalidSnapshot {
-            reason: missing_section_reason(SectionKind::Keys),
+            reason: "missing required keys section",
         });
     }
     if keys
@@ -995,32 +1000,7 @@ fn key_sections(sections: &[SectionDescriptor]) -> Result<Vec<SectionDescriptor>
             reason: "keys and band-hash sections are not paired",
         });
     }
-    Ok(keys)
-}
-
-fn required_unique_section(
-    layout: &FileLayout,
-    kind: SectionKind,
-) -> Result<SectionDescriptor, LazyStoreError> {
-    let mut matches = layout
-        .sections()
-        .iter()
-        .copied()
-        .filter(|descriptor| descriptor.kind() == kind);
-    let descriptor = matches.next().ok_or(LazyStoreError::InvalidSnapshot {
-        reason: missing_section_reason(kind),
-    })?;
-    if matches.next().is_some() {
-        return Err(LazyStoreError::InvalidSnapshot {
-            reason: duplicate_section_reason(kind),
-        });
-    }
-    if !descriptor.required() {
-        return Err(LazyStoreError::InvalidSnapshot {
-            reason: "required metadata section is marked optional",
-        });
-    }
-    Ok(descriptor)
+    Ok(keys.into_iter().zip(hashes).collect())
 }
 
 /// Return the bucket sections of a base snapshot, or of a delta record when
@@ -1056,26 +1036,6 @@ fn collect_bucket_sections(
         }
     }
     Ok(sections)
-}
-
-const fn missing_section_reason(kind: SectionKind) -> &'static str {
-    match kind {
-        SectionKind::Keys => "missing required keys section",
-        SectionKind::BandHashes => "missing required band-hash section",
-        SectionKind::Buckets => "missing required bucket section",
-        SectionKind::Tombstones => "missing required tombstone section",
-        SectionKind::Signatures => "missing required signature section",
-    }
-}
-
-const fn duplicate_section_reason(kind: SectionKind) -> &'static str {
-    match kind {
-        SectionKind::Keys => "duplicate keys section",
-        SectionKind::BandHashes => "duplicate band-hash section",
-        SectionKind::Buckets => "duplicate singleton bucket section",
-        SectionKind::Tombstones => "duplicate tombstone section",
-        SectionKind::Signatures => "duplicate signature section",
-    }
 }
 
 fn widen<T: Copy + Into<u64>>(values: &[T]) -> Vec<u64> {
@@ -1222,17 +1182,10 @@ fn decode_phase1_keys(payload: &[u8]) -> Result<Vec<u64>, LazyStoreError> {
             reason: "phase-1 keys payload length is invalid",
         });
     }
-    let keys = payload[U64_BYTES..]
+    payload[U64_BYTES..]
         .chunks_exact(U64_BYTES)
         .map(read_u64_exact)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut seen = HashSet::new();
-    if keys.iter().any(|key| !seen.insert(*key)) {
-        return Err(LazyStoreError::InvalidSnapshot {
-            reason: "duplicate key in persisted keys section",
-        });
-    }
-    Ok(keys)
+        .collect()
 }
 
 fn decode_phase1_band_hashes(
