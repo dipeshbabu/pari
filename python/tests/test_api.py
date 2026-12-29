@@ -29,6 +29,22 @@ def sketch64(base: int, *, num_perm: int = 64, seed: int = 7) -> MinHash64:
 
 
 class MinHashTests(unittest.TestCase):
+    def test_merging_a_sketch_with_itself_preserves_the_union(self) -> None:
+        for sketch_type in (MinHash, MinHash64):
+            with self.subTest(sketch_type=sketch_type.__name__):
+                sketch = sketch_type(num_perm=32, seed=7)
+                sketch.merge(sketch)
+                self.assertTrue(sketch.is_empty)
+                sketch.update(b"alpha")
+                before = sketch.signature
+                sketch.merge(sketch)
+                self.assertEqual(sketch.signature, before)
+                sketch.update(b"beta")
+                expected = sketch_type.from_values(
+                    [b"alpha", b"beta"], num_perm=32, seed=7
+                )
+                self.assertEqual(sketch.signature, expected.signature)
+
     def test_scalar_and_batch_updates_match(self) -> None:
         values = [b"alpha", bytearray(b"beta"), memoryview(b"gamma")]
         scalar = MinHash(num_perm=64, seed=7)
