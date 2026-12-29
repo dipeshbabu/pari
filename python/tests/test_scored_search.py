@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pari import ConfigurationError, Index, Index64, MinHash, MinHash64
+from pari import ConfigurationError, Index, Index64, MinHash, MinHash64, ReadOnlyIndex
 
 
 def values(start: int, stop: int) -> list[bytes]:
@@ -18,6 +18,28 @@ class ScoredSearchTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._directory.cleanup()
+
+    def test_empty_scored_batches_validate_filters_and_signature_storage(self) -> None:
+        for writer in (Index, Index64):
+            for enabled in (True, False):
+                path = self.root / f"{writer.__name__}-{enabled}.pari"
+                writer.create(path, num_perm=32, store_signatures=enabled).close()
+                for reader in (writer, ReadOnlyIndex):
+                    with (
+                        self.subTest(writer=writer, reader=reader, signatures=enabled),
+                        reader.open(path) as index,
+                    ):
+                        if enabled:
+                            self.assertEqual(index.search_scored_many([], top_k=1), [])
+                            with self.assertRaises(ConfigurationError):
+                                index.search_scored_many([], top_k=0)
+                            with self.assertRaises(ConfigurationError):
+                                index.search_scored_many([], min_similarity=1.5)
+                        else:
+                            with self.assertRaisesRegex(
+                                ConfigurationError, "store signatures"
+                            ):
+                                index.search_scored_many([])
 
     def test_scores_match_jaccard_and_survive_reopen(self) -> None:
         query = MinHash.from_values(values(0, 100), seed=7)

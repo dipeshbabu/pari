@@ -413,12 +413,7 @@ impl LazyIndexCore {
         }
     }
 
-    fn query_scored(
-        &mut self,
-        hashes: &[u64],
-        query: &[u64],
-        filter: ScoreFilter,
-    ) -> Result<Vec<ScoredCandidate>, LazyStoreError> {
+    fn validate_scoring(&self, filter: ScoreFilter) -> Result<(), LazyStoreError> {
         filter
             .validate()
             .map_err(|error| LazyStoreError::InvalidScoreFilter {
@@ -427,6 +422,15 @@ impl LazyIndexCore {
         if !self.stores_signatures {
             return Err(LazyStoreError::SignaturesUnavailable);
         }
+        Ok(())
+    }
+
+    fn query_scored(
+        &mut self,
+        hashes: &[u64],
+        query: &[u64],
+        filter: ScoreFilter,
+    ) -> Result<Vec<ScoredCandidate>, LazyStoreError> {
         let mut candidates = HashSet::new();
         self.collect_candidates(hashes, &mut candidates)?;
         let mut keys: Vec<_> = candidates.into_iter().collect();
@@ -645,6 +649,7 @@ macro_rules! impl_lazy_index {
             ) -> Result<Vec<ScoredCandidate>, LazyStoreError> {
                 let started = self.inner.query_metrics.as_ref().map(|_| Instant::now());
                 let hashes = self.band_hashes(sketch)?;
+                self.inner.validate_scoring(filter)?;
                 let query = widen(sketch.signature());
                 let scored = self.inner.query_scored(&hashes, &query, filter)?;
                 if let (Some(metrics), Some(started)) = (&mut self.inner.query_metrics, started) {
@@ -659,6 +664,7 @@ macro_rules! impl_lazy_index {
                 sketches: impl IntoIterator<Item = &'a $sketch>,
                 filter: ScoreFilter,
             ) -> Result<Vec<Vec<ScoredCandidate>>, LazyStoreError> {
+                self.inner.validate_scoring(filter)?;
                 let mut output = Vec::new();
                 for sketch in sketches {
                     output.push(self.query_scored(sketch, filter)?);

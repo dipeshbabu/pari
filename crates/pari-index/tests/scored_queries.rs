@@ -75,6 +75,10 @@ fn in_memory_scoring_requires_storage_and_valid_filters() {
     plain.insert(1, &item).expect("insert");
     assert!(!plain.stores_signatures());
     assert!(matches!(
+        plain.query_scored_many([], ScoreFilter::new()),
+        Err(LshError::SignaturesUnavailable)
+    ));
+    assert!(matches!(
         plain.query_scored(&item, ScoreFilter::new()),
         Err(LshError::SignaturesUnavailable)
     ));
