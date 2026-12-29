@@ -75,7 +75,8 @@ Signatures are stored in optional `Signatures` sections (see the
 [index format](index-format.md)). Pari releases that predate them skip the
 sections when reading. Committing such a file with an older release rewrites
 it without signatures, after which scored queries report that signatures are
-unavailable. The bounded external builder copies signature sections unchanged.
+unavailable. Both the reference and bounded external builders validate and
+preserve stored signature sections, even when the index is empty.
 
 Read-only `LazyIndex32` and `LazyIndex64` answer the same scored queries from a
 file written with stored signatures: `query_scored`, `query_scored_many`, and
