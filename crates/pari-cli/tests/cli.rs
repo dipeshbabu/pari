@@ -89,6 +89,49 @@ fn signature64(values: &[&str], num_perm: usize, seed: u64) -> Vec<u64> {
 }
 
 #[test]
+fn batch_limit_does_not_require_allocating_unused_records() {
+    let input = temp_path("batch-limit", "jsonl");
+    fs::write(
+        &input,
+        "{\"key\":7,\"values\":[\"x\"]}\n{\"key\":2,\"values\":[\"x\"]}\n",
+    )
+    .expect("records");
+    let limit = usize::MAX.to_string();
+    for scheme in [AFFINE32_SCHEME, AFFINE64_SCHEME] {
+        let path = temp_path("batch-limit", "pari");
+        let options = [
+            "--input",
+            input.to_str().expect("input path"),
+            "--batch-size",
+            &limit,
+            "--signature-scheme",
+            scheme,
+            "--json",
+        ];
+        let indexed = pari()
+            .arg("index")
+            .args(options)
+            .arg("--output")
+            .arg(&path)
+            .output()
+            .expect("run index");
+        assert_success(&indexed);
+        let summary: serde_json::Value = serde_json::from_slice(&indexed.stdout).expect("summary");
+        assert_eq!(summary["items"], 2);
+        let deduped = pari()
+            .arg("dedup")
+            .args(options)
+            .output()
+            .expect("run dedup");
+        assert_success(&deduped);
+        let group: serde_json::Value = serde_json::from_slice(&deduped.stdout).expect("group");
+        assert_eq!(group["members"], serde_json::json!([2, 7]));
+        fs::remove_file(path).expect("remove index");
+    }
+    fs::remove_file(input).expect("remove records");
+}
+
+#[test]
 fn search_text_output_escapes_control_characters_and_json_preserves_ids() {
     let hostile_id = "query\u{1b}[31m\n\r\tend";
     for scheme in [AFFINE32_SCHEME, AFFINE64_SCHEME] {
