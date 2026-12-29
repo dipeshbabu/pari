@@ -664,10 +664,24 @@ macro_rules! impl_lazy_index {
                 sketches: impl IntoIterator<Item = &'a $sketch>,
                 filter: ScoreFilter,
             ) -> Result<Vec<Vec<ScoredCandidate>>, LazyStoreError> {
+                let started = self.inner.query_metrics.as_ref().map(|_| Instant::now());
                 self.inner.validate_scoring(filter)?;
                 let mut output = Vec::new();
+                let mut candidates = 0_usize;
                 for sketch in sketches {
-                    output.push(self.query_scored(sketch, filter)?);
+                    let hashes = self.band_hashes(sketch)?;
+                    let query = widen(sketch.signature());
+                    let scored = self.inner.query_scored(&hashes, &query, filter)?;
+                    candidates = candidates.saturating_add(scored.len());
+                    output.push(scored);
+                }
+                if let (Some(metrics), Some(started)) = (&mut self.inner.query_metrics, started) {
+                    metrics.record(
+                        output.len(),
+                        candidates,
+                        output.len().saturating_mul(self.inner.item_count),
+                        started.elapsed(),
+                    );
                 }
                 Ok(output)
             }

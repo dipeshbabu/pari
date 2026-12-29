@@ -80,6 +80,40 @@ fn probes(items: u64) -> Vec<(u64, u64)> {
 }
 
 #[test]
+fn scored_batch_records_one_operation_only_after_success() {
+    let path = test_path("scored-metrics");
+    let _ = fs::remove_file(&path);
+    let options = PersistentIndexOptions::new().store_signatures(true);
+    let mut writer =
+        PersistentIndex32::create_with_options(&path, 0.5, 128, 7, options).expect("create");
+    let query = sketch(3, 0);
+    writer
+        .insert_many([(1, &query), (2, &query)])
+        .expect("insert");
+    writer.close().expect("commit");
+    let mut lazy = LazyIndex32::open(&path).expect("open lazy");
+    lazy.set_observability(true);
+    let filter = ScoreFilter::new().top_k(1);
+    let wrong_seed = MinHash32::new(128, 8).expect("sketch");
+    assert!(lazy
+        .query_scored_many([&query, &wrong_seed], filter)
+        .is_err());
+    assert_eq!(lazy.stats().queries.expect("metrics").operations, 0);
+    let rows = lazy
+        .query_scored_many([&query, &query], filter)
+        .expect("query");
+    assert_eq!(rows.len(), 2);
+    let metrics = lazy.stats().queries.expect("metrics");
+    assert_eq!((metrics.operations, metrics.queries), (1, 2));
+    assert_eq!((metrics.candidates, metrics.possible_candidates), (2, 4));
+    lazy.query_scored_many([], filter).expect("empty batch");
+    let metrics = lazy.stats().queries.expect("metrics");
+    assert_eq!((metrics.operations, metrics.queries), (2, 2));
+    drop(lazy);
+    fs::remove_file(path).expect("remove index");
+}
+
+#[test]
 fn lazy_queries_match_the_persistent_index_across_deltas() {
     let (path, index) = build32("parity", 1_200, true);
     let mut lazy = LazyIndex32::open(&path).expect("open lazy");
