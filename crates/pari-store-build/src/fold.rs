@@ -49,10 +49,10 @@ fn invalid(reason: &'static str) -> BuildError {
     BuildError::InvalidSource { reason }
 }
 
-/// Write the live state of `source`, a file with appended generations, to
+/// Write the live state of `file`, a file with appended generations, to
 /// `output` as a base-only snapshot without bucket sections.
 pub(crate) fn write_folded_snapshot(
-    source: &Path,
+    file: &mut File,
     layout: &FileLayout,
     output: &Path,
     nonce: u128,
@@ -66,7 +66,6 @@ pub(crate) fn write_folded_snapshot(
     let signature_width = signature_row_bytes(metadata.signature_scheme(), metadata.num_perm())
         .map_err(|_| BuildError::LengthOverflow)?;
 
-    let mut file = File::open(source)?;
     let mut generations = Vec::with_capacity(layout.deltas().len() + 1);
     let sections = std::iter::once(layout.sections()).chain(
         layout
@@ -77,7 +76,7 @@ pub(crate) fn write_folded_snapshot(
     for (index, sections) in sections.enumerate() {
         generations.push(Generation::open(
             layout,
-            &mut file,
+            file,
             sections,
             index == 0,
             bands,
@@ -101,7 +100,7 @@ pub(crate) fn write_folded_snapshot(
     let mut keys_out = BufWriter::new(create_new(&keys_path)?);
     let mut hashes_out = BufWriter::new(create_new(&hashes_path)?);
     let mut signatures_out = BufWriter::new(create_new(&signatures_path)?);
-    let live = merge(&mut file, &mut generations, |generation, key| {
+    let live = merge(file, &mut generations, |generation, key| {
         keys_out.write_all(&key.to_le_bytes())?;
         hashes_out.write_all(&generation.hash_row)?;
         if signatures {

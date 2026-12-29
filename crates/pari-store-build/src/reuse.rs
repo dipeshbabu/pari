@@ -24,7 +24,6 @@ use std::{
     fs::File,
     hash::{BuildHasher, Hasher as _},
     io::{self, BufReader, Read, Seek, SeekFrom},
-    path::Path,
 };
 
 use crc32fast::Hasher;
@@ -33,7 +32,7 @@ use pari_format::{
     BUCKET_SEGMENT_TARGET_BYTES,
 };
 
-use crate::{BuildError, MetadataChunk, U64_BYTES, U64_BYTES_U64};
+use crate::{BuildError, MetadataChunk, SourceCursor, U64_BYTES, U64_BYTES_U64};
 
 const SEGMENT_MAGIC: [u8; 8] = *b"PARIBKT\0";
 const SEGMENT_VERSION: u16 = 1;
@@ -80,7 +79,7 @@ fn to_usize(value: u64) -> Checked<usize> {
 /// `chunks` must already be checksum-verified, and their keys strictly
 /// increasing, so each key appears once.
 pub(crate) fn reusable_source_buckets(
-    source: &Path,
+    source: &File,
     layout: &FileLayout,
     chunks: &[MetadataChunk],
     bands: usize,
@@ -94,7 +93,7 @@ pub(crate) fn reusable_source_buckets(
 }
 
 fn check(
-    source: &Path,
+    source: &File,
     layout: &FileLayout,
     chunks: &[MetadataChunk],
     bands: usize,
@@ -109,7 +108,6 @@ fn check(
     require(!sections.is_empty())?;
     let hasher = EntryHasher::new();
 
-    let file = File::open(source)?;
     let mut walker = SectionWalker {
         bands: u32::try_from(bands).map_err(|_| Stop::Mismatch)?,
         hasher: &hasher,
@@ -119,7 +117,7 @@ fn check(
     };
     let mut shapes = Vec::with_capacity(sections.len());
     for section in &sections {
-        shapes.push(walker.section(&file, *section)?);
+        shapes.push(walker.section(source, *section)?);
     }
     require(segments_are_canonical(&shapes)?)?;
     require(walker.fingerprint.count == records)?;
@@ -185,7 +183,7 @@ fn split_u128(value: u128) -> [u64; 2] {
 
 /// Fingerprint every `(band, hash, key)` entry the source's band hashes imply.
 fn band_hash_fingerprint(
-    source: &Path,
+    source: &File,
     chunks: &[MetadataChunk],
     bands: usize,
     hasher: &EntryHasher,
@@ -194,8 +192,8 @@ fn band_hash_fingerprint(
     let row_bytes = bands.checked_mul(U64_BYTES).ok_or(Stop::Mismatch)?;
     let mut row = vec![0_u8; row_bytes];
     let mut key_raw = [0_u8; U64_BYTES];
-    let mut key_reader = BufReader::with_capacity(READ_BUFFER_BYTES, File::open(source)?);
-    let mut row_reader = BufReader::with_capacity(READ_BUFFER_BYTES, File::open(source)?);
+    let mut key_reader = BufReader::with_capacity(READ_BUFFER_BYTES, SourceCursor::new(source));
+    let mut row_reader = BufReader::with_capacity(READ_BUFFER_BYTES, SourceCursor::new(source));
     for chunk in chunks {
         key_reader.seek(SeekFrom::Start(chunk.keys.payload_offset() + U64_BYTES_U64))?;
         row_reader.seek(SeekFrom::Start(
