@@ -447,7 +447,7 @@ impl PersistentIndexCore {
         store_signatures: bool,
         before_publish: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<Self, StoreError> {
-        let path = path.to_path_buf();
+        let path = std::path::absolute(path)?;
         ensure_destination_absent(&path)?;
         validate_lsh_configuration(scheme, threshold, num_perm, seed, params)?;
         let mut store = Self::empty(path, threshold, num_perm, seed, params, scheme);
@@ -459,7 +459,7 @@ impl PersistentIndexCore {
     }
 
     fn open(path: &Path, scheme: SignatureScheme) -> Result<Self, StoreError> {
-        let path = path.to_path_buf();
+        let path = std::path::absolute(path)?;
         let mut file = File::open(&path)?;
         let generation = FileGeneration::of(&file).ok();
         let layout = FileLayout::read_with_generations(&mut file)?;

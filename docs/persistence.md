@@ -86,6 +86,10 @@ signature sections return `LazyStoreError::SignaturesUnavailable`.
 
 Use one persistent-index writer for an index path at a time.
 
+Relative paths are resolved when you create or open the index. Changing the
+working directory later leaves the handle's statistics, lock, and commits
+pointing at the original location.
+
 Pari never lets one handle silently overwrite another handle's commit. Every
 commit with changes takes an exclusive operating-system lock on a sibling
 `<index>.lock` file, waiting while another commit to the same path finishes,
