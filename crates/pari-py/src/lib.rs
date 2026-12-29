@@ -244,12 +244,21 @@ impl FeatureRows {
     fn end_row(&mut self) {
         self.row_ends.push(self.feature_ends.len());
         if self.row_ends.len() == 1 {
-            // Size the buffers for the rest of the chunk from its first row,
-            // so they do not grow by repeated doubling.
-            let rows = self.row_ends.capacity().saturating_sub(1);
-            self.bytes.reserve(self.bytes.len().saturating_mul(rows));
-            self.feature_ends
-                .reserve(self.feature_ends.len().saturating_mul(rows));
+            // A one-row iterator can have the same chunk limit as a full
+            // batch. Bound speculative growth even for a large first row.
+            const MAX_RESERVE_BYTES: usize = 8 * 1024 * 1024;
+            let row_bytes = self.bytes.len().saturating_add(
+                self.feature_ends
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            );
+            let rows = self
+                .row_ends
+                .capacity()
+                .min(MAX_RESERVE_BYTES / row_bytes.max(1))
+                .saturating_sub(1);
+            self.bytes.reserve(self.bytes.len() * rows);
+            self.feature_ends.reserve(self.feature_ends.len() * rows);
         }
     }
 
@@ -2595,7 +2604,26 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ingest_chunk_rows, INGEST_CHUNK_ROWS, MIN_INGEST_CHUNK_ROWS};
+    use super::{ingest_chunk_rows, FeatureRows, INGEST_CHUNK_ROWS, MIN_INGEST_CHUNK_ROWS};
+
+    #[test]
+    fn an_outlier_first_row_does_not_reserve_a_chunk_of_outliers() {
+        let mut rows = FeatureRows::with_capacity(INGEST_CHUNK_ROWS);
+        for _ in 0..1_024 {
+            rows.push_feature(b"abcdefgh");
+        }
+        rows.end_row();
+        let reserved =
+            rows.bytes.capacity() + rows.feature_ends.capacity() * std::mem::size_of::<usize>();
+        assert!(
+            reserved <= 16 * 1024 * 1024,
+            "reserved {reserved} bytes for one row"
+        );
+        rows.push_feature(b"next");
+        rows.end_row();
+        assert_eq!(rows.row(0).count(), 1_024);
+        assert_eq!(rows.row(1).collect::<Vec<_>>(), [b"next".as_slice()]);
+    }
 
     #[test]
     fn small_batches_split_into_about_four_chunks() {
