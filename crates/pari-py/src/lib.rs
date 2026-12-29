@@ -342,14 +342,17 @@ fn indexed_signature_error(py: Python<'_>, error: &PyErr, index: usize) -> PyErr
     PyErr::from_type(error.get_type(py), format!("signature[{index}]: {message}"))
 }
 
-fn collect_signature64(py: Python<'_>, signature: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+fn collect_signature<T>(py: Python<'_>, signature: &Bound<'_, PyAny>) -> PyResult<Vec<T>>
+where
+    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
+{
     signature
         .try_iter()?
         .enumerate()
         .map(|(index, value)| {
             value
                 .map_err(|error| indexed_signature_error(py, &error, index))?
-                .extract::<u64>()
+                .extract::<T>()
                 .map_err(|error| indexed_signature_error(py, &error, index))
         })
         .collect()
@@ -457,7 +460,8 @@ impl PyMinHash {
     /// Reconstruct a Pari affine32 sketch from a compatible signature.
     #[staticmethod]
     #[pyo3(signature = (signature, *, seed = 1))]
-    fn from_signature(signature: Vec<u32>, seed: u64) -> PyResult<Self> {
+    fn from_signature(py: Python<'_>, signature: &Bound<'_, PyAny>, seed: u64) -> PyResult<Self> {
+        let signature = collect_signature(py, signature)?;
         MinHash32::from_signature(signature, seed)
             .map(|inner| Self { inner })
             .map_err(|error| binding_error(error.into()))
@@ -615,7 +619,7 @@ impl PyMinHash64 {
     #[staticmethod]
     #[pyo3(signature = (signature, *, seed = 1))]
     fn from_signature(py: Python<'_>, signature: &Bound<'_, PyAny>, seed: u64) -> PyResult<Self> {
-        let signature = collect_signature64(py, signature)?;
+        let signature = collect_signature(py, signature)?;
         MinHash64::from_signature(signature, seed)
             .map(|inner| Self { inner })
             .map_err(|error| binding_error(error.into()))

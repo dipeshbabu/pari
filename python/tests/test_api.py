@@ -29,6 +29,21 @@ def sketch64(base: int, *, num_perm: int = 64, seed: int = 7) -> MinHash64:
 
 
 class MinHashTests(unittest.TestCase):
+    def test_affine32_signature_accepts_one_pass_iterators(self) -> None:
+        values = [0, 17, 2**32 - 1]
+        restored = MinHash.from_signature((item for item in values), seed=7)
+        self.assertEqual(restored.signature, values)
+        self.assertEqual(restored.seed, 7)
+        expected = MinHash.from_signature(values, seed=7)
+        restored.update(b"next")
+        expected.update(b"next")
+        self.assertEqual(restored.signature, expected.signature)
+        for invalid in (-1, 2**32):
+            with self.assertRaisesRegex(OverflowError, r"signature\[1\]"):
+                MinHash.from_signature(iter([1, invalid]))
+        with self.assertRaisesRegex(TypeError, r"signature\[1\]"):
+            MinHash.from_signature(iter([1, "invalid"]))
+
     def test_merging_a_sketch_with_itself_preserves_the_union(self) -> None:
         for sketch_type in (MinHash, MinHash64):
             with self.subTest(sketch_type=sketch_type.__name__):
