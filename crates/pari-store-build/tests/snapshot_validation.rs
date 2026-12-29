@@ -163,6 +163,42 @@ fn lazy_open_rejects_key_checksum_count_and_uniqueness_errors() {
 }
 
 #[test]
+fn lazy_open_checks_band_hash_integrity_and_row_alignment() {
+    let fixture = Fixture::new();
+    let path = fixture.path("broken-hashes");
+    for scheme in [
+        SignatureScheme::PariAffine32V1,
+        SignatureScheme::PariAffine64V1,
+    ] {
+        let original = snapshot(scheme, &[1, 9], true, true, None);
+        let layout = FileLayout::read_from(&mut Cursor::new(&original)).expect("layout");
+        let hashes = layout.section(SectionKind::BandHashes).expect("hashes");
+        let mut damaged = original.clone();
+        damaged[usize::try_from(hashes.payload_offset()).expect("offset") + 8] ^= 1;
+        fs::write(&path, damaged).expect("write");
+        assert!(
+            lazy_count(&path, scheme).is_err(),
+            "accepted damaged band hashes"
+        );
+
+        // Reframe the table with a valid checksum but an incorrect shape.
+        let file = IndexFile::decode(&original).expect("decode");
+        for (count, len) in [(1_u64, 24), (2, 24), (u64::MAX, 40)] {
+            let mut sections = file.sections().to_vec();
+            let mut payload = sections[1].payload()[..len].to_vec();
+            payload[..8].copy_from_slice(&count.to_le_bytes());
+            sections[1] = Section::new(SectionKind::BandHashes, true, payload).expect("hashes");
+            let invalid = IndexFile::new(file.metadata().clone(), sections).expect("file");
+            fs::write(&path, invalid.encode().expect("encode")).expect("write");
+            assert!(
+                lazy_count(&path, scheme).is_err(),
+                "accepted {count} rows of {len} bytes"
+            );
+        }
+    }
+}
+
+#[test]
 fn converters_reject_duplicate_keys_and_required_unknown_semantics() {
     for scheme in [
         SignatureScheme::PariAffine32V1,

@@ -255,7 +255,6 @@ impl LazyIndexCore {
         let mut file = File::open(path)?;
         let layout = FileLayout::read_with_generations(&mut file)?;
         validate_metadata(layout.metadata(), expected_scheme)?;
-        let pairs = key_metadata_pairs(layout.sections())?;
         let bucket_sections = collect_bucket_sections(layout.sections(), false)?;
         if bucket_sections.is_empty() {
             return Err(LazyStoreError::InvalidSnapshot {
@@ -263,12 +262,7 @@ impl LazyIndexCore {
             });
         }
 
-        let mut keys = Vec::new();
-        for (descriptor, _) in pairs {
-            keys.extend(read_source_keys_in_file_order(
-                &layout, &mut file, descriptor,
-            )?);
-        }
+        let mut keys = read_catalog(&layout, &mut file, layout.sections())?;
         let signatures = read_lazy_signatures(&layout, layout.sections(), &mut file, &keys)?;
         keys.sort_unstable();
         if keys.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -350,10 +344,7 @@ impl LazyIndexCore {
                     self.suppressed.insert(key);
                 }
             }
-            let mut keys = Vec::new();
-            for (descriptor, _) in key_metadata_pairs(&sections)? {
-                keys.extend(read_keys(&self.layout, &mut self.file, descriptor)?);
-            }
+            let keys = read_catalog(&self.layout, &mut self.file, &sections)?;
             for key in &keys {
                 if self.homes.contains_key(key) || self.is_live_in(0, *key) {
                     return Err(LazyStoreError::InvalidSnapshot {
@@ -1085,13 +1076,31 @@ fn signature_segments(
     Ok(segments)
 }
 
-/// Read a keys section in file order, validating its length and checksum.
-fn read_source_keys_in_file_order(
+/// Keep only the keys, but check every paired hash table before accepting
+/// this generation. Signature positions depend on preserving file order.
+fn read_catalog(
     layout: &FileLayout,
     file: &mut File,
-    descriptor: SectionDescriptor,
+    sections: &[SectionDescriptor],
 ) -> Result<Vec<u64>, LazyStoreError> {
-    read_keys(layout, file, descriptor)
+    let mut keys = Vec::new();
+    let row_bytes = u64::from(layout.metadata().bands()) * 8;
+    for (key_section, hashes) in key_metadata_pairs(sections)? {
+        let chunk = read_keys(layout, file, key_section)?;
+        let count = read_u64_exact(&layout.read_section_range(file, hashes, 0, U64_BYTES)?)?;
+        let expected = count
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.checked_add(8))
+            .ok_or(LazyStoreError::LengthOverflow)?;
+        if usize::try_from(count).ok() != Some(chunk.len()) || expected != hashes.payload_length() {
+            return Err(LazyStoreError::InvalidSnapshot {
+                reason: "band-hash section does not match its keys and band count",
+            });
+        }
+        verify_section_checksum(file, hashes)?;
+        keys.extend(chunk);
+    }
+    Ok(keys)
 }
 
 fn read_keys(
