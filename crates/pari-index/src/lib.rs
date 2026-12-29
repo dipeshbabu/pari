@@ -797,6 +797,9 @@ macro_rules! impl_lsh_index {
             ) -> Result<Vec<Vec<ScoredCandidate>>, LshError> {
                 let started = self.data.query_observer.as_ref().map(|_| Instant::now());
                 filter.validate().map_err(LshError::InvalidScoreFilter)?;
+                if !self.stores_signatures() {
+                    return Err(LshError::SignaturesUnavailable);
+                }
                 let mut output = Vec::new();
                 let mut candidates = HashSet::new();
                 let mut candidate_count = 0_usize;

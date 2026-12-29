@@ -749,6 +749,7 @@ impl PersistentIndexCore {
         filter: ScoreFilter,
         started: Option<Instant>,
     ) -> Result<Vec<ScoredCandidate>, StoreError> {
+        self.validate_scoring(filter)?;
         let scored = self.score_candidates(hashes, signature, filter)?;
         self.record_query_metrics(1, scored.len(), self.len(), started);
         Ok(scored)
@@ -760,6 +761,7 @@ impl PersistentIndexCore {
         filter: ScoreFilter,
         started: Option<Instant>,
     ) -> Result<Vec<Vec<ScoredCandidate>>, StoreError> {
+        self.validate_scoring(filter)?;
         let mut output = Vec::with_capacity(queries.len());
         let mut candidate_count = 0_usize;
         for (hashes, signature) in queries {
@@ -776,16 +778,20 @@ impl PersistentIndexCore {
         Ok(output)
     }
 
+    fn validate_scoring(&self, filter: ScoreFilter) -> Result<(), StoreError> {
+        filter.validate()?;
+        if self.signatures.is_none() {
+            return Err(StoreError::SignaturesUnavailable);
+        }
+        Ok(())
+    }
+
     fn score_candidates(
         &self,
         hashes: &[u64],
         signature: &[u64],
         filter: ScoreFilter,
     ) -> Result<Vec<ScoredCandidate>, StoreError> {
-        filter.validate()?;
-        if self.signatures.is_none() {
-            return Err(StoreError::SignaturesUnavailable);
-        }
         let mut candidates = HashSet::new();
         self.collect_candidates(hashes, &mut candidates)?;
         let mut keys: Vec<_> = candidates.into_iter().collect();
