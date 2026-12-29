@@ -27,7 +27,7 @@ class PreCommitPolicyTests(unittest.TestCase):
                 ),
                 (
                     "https://github.com/astral-sh/ruff-pre-commit",
-                    "9026c9127e153371d7a78dfcb0c45ae2046a3d10",
+                    "38633d9dcfcefeec97cfd6ca7d3466f08dd696d4",
                 ),
             ],
         )
